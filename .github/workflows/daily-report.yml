@@ -2,7 +2,7 @@ name: MADEN Daily Report
 
 on:
   schedule:
-    - cron: "0 10 * * *"
+    - cron: "0 10 * * *"   # UTC 10:00 = 北京 18:00
   workflow_dispatch: {}
 
 jobs:
