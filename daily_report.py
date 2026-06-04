@@ -48,6 +48,7 @@ SHOPIFY_CLIENT_ID = os.environ.get("SHOPIFY_CLIENT_ID", "")
 SHOPIFY_CLIENT_SECRET = os.environ.get("SHOPIFY_CLIENT_SECRET", "")
 FEISHU_APP_ID = os.environ.get("FEISHU_APP_ID", "")
 FEISHU_APP_SECRET = os.environ.get("FEISHU_APP_SECRET", "")
+ISSUE_NOTE = os.environ.get("ISSUE_NOTE", "").strip()   # ④ 解决不了的问题；空=暂无
 
 TZ = ZoneInfo(CONFIG["STORE_TIMEZONE"])
 GQL_URL = f"https://{CONFIG['STORE_DOMAIN']}/admin/api/{CONFIG['API_VERSION']}/graphql.json"
@@ -84,7 +85,7 @@ def products_count(query_filter):
     return gql(q, {"q": query_filter})["productsCount"]["count"]
 
 
-def shopifyql(ql):
+def shopifyql_rows(ql):
     q = """
     query($q:String!){
       shopifyqlQuery(query:$q){
@@ -94,30 +95,44 @@ def shopifyql(ql):
     }"""
     try:
         res = gql(q, {"q": ql})["shopifyqlQuery"]
-        rows = ((res or {}).get("tableData") or {}).get("rows") or []
-        return rows[0] if rows else None   # dict: 列名 -> 值(字符串)
+        return ((res or {}).get("tableData") or {}).get("rows") or []
     except Exception as e:
         print("shopifyql failed:", e, "|", ql)
-    return None
+        return []
 
 
 def listing_stats(since_dt, until_dt):
     total_active = products_count("status:active")
-    field = {"created": "created_at", "published": "published_at",
-             "updated": "updated_at"}.get(CONFIG["YDAY_BASIS"], "created_at")
-    yday = products_count(
-        f"{field}:>='{since_dt.isoformat()}' {field}:<'{until_dt.isoformat()}'")
+    # 近 24 小时新建(上新)数
+    new_cnt = products_count(
+        f"created_at:>='{since_dt.isoformat()}' created_at:<'{until_dt.isoformat()}'")
     target = CONFIG["TARGET_TOTAL"] or total_active
-    return {"total_now": total_active, "total_target": target, "yday_listed": yday}
+    return {"total_now": total_active, "total_target": target, "yday_listed": new_cnt}
 
 
-def sales_summary(yesterday):
-    d = yesterday.isoformat()
+def sales_summary(since_dt, until_dt):
+    """按小时取 sessions/conversion_rate，累加落在 [since, until) 的小时 = 滚动24小时。"""
     out = {"sessions": "—", "conv": "—"}
-    t = shopifyql(f"FROM sessions SHOW sessions, conversion_rate SINCE {d} UNTIL {d}")
-    if t:
-        out["sessions"] = int(float(t["sessions"]))
-        out["conv"] = f"{float(t['conversion_rate']) * 100:.2f}%"
+    rows = shopifyql_rows(
+        "FROM sessions SHOW sessions, conversion_rate SINCE -2d UNTIL today TIMESERIES hour")
+    tot_s, tot_conv, got = 0, 0.0, False
+    for r in rows:
+        h = r.get("hour")
+        if not h:
+            continue
+        try:
+            t = dt.datetime.fromisoformat(h.replace("Z", "+00:00"))
+        except Exception:
+            continue
+        if since_dt <= t < until_dt:
+            s = int(float(r.get("sessions") or 0))
+            cv = float(r.get("conversion_rate") or 0)
+            tot_s += s
+            tot_conv += s * cv
+            got = True
+    if got:
+        out["sessions"] = tot_s
+        out["conv"] = f"{(tot_conv / tot_s * 100) if tot_s else 0:.2f}%"
     return out
 
 
@@ -238,7 +253,10 @@ def take_screenshots(out_dir):
     }
     paths = {}
     with sync_playwright() as p:
-        browser = p.chromium.launch(channel="chrome", args=["--no-sandbox"])
+        try:
+            browser = p.chromium.launch(channel="chrome", args=["--no-sandbox"])
+        except Exception:
+            browser = p.chromium.launch(args=["--no-sandbox"])   # 云端用自带 chromium
         for tag, opts in devices.items():
             ctx = browser.new_context(**opts)
             # 预先种"已关闭"cookie，Halo 弹窗加载时直接不弹
@@ -365,10 +383,10 @@ def build_card(listing, sales, top, img_keys, report_date):
         {"tag": "div", "text": {"tag": "lark_md", "content":
             f"**① 上品日报**\n"
             f"当前上品数 / 应上：**{listing['total_now']}** / {listing['total_target']} ({sign}{gap})\n"
-            f"昨日上品数（新建）：**{listing['yday_listed']}**"}},
+            f"近 24 小时上新：**{listing['yday_listed']}**"}},
         {"tag": "hr"},
         {"tag": "div", "text": {"tag": "lark_md", "content":
-            f"**② 销售日报**\n"
+            f"**② 销售日报（近 24 小时）**\n"
             f"整店访客 **{sales['sessions']}** ｜ 整店转化率 **{sales['conv']}**\n"
             f"<font color='grey'>注：访客/转化率取整店数据 —— Shopify 标准分析无法把访客/转化率拆到单品，"
             f"故不在下表逐款展示。</font>"}},
@@ -377,7 +395,7 @@ def build_card(listing, sales, top, img_keys, report_date):
     ]
 
     if not top:
-        elements.append({"tag": "div", "text": {"tag": "lark_md", "content": "_当日无销售_"}})
+        elements.append({"tag": "div", "text": {"tag": "lark_md", "content": "_近24小时无销售_"}})
     for r in top:
         txt = {"tag": "div", "text": {"tag": "lark_md", "content":
                f"**款号 {r['style']}**\n{r['title']}\n"
@@ -422,7 +440,7 @@ def build_card(listing, sales, top, img_keys, report_date):
     # ④ 预留
     elements.append({"tag": "hr"})
     elements.append({"tag": "div", "text": {"tag": "lark_md", "content":
-                     "**④ 解决不了的问题**\n暂无"}})
+                     f"**④ 解决不了的问题**\n{ISSUE_NOTE or '暂无'}"}})
 
     return {
         "config": {"wide_screen_mode": True},
@@ -447,14 +465,14 @@ def feishu_send_card(token, receive_id, id_type, card):
 
 def main():
     _HEADERS["X-Shopify-Access-Token"] = shopify_token()   # 换 Shopify token
-    now = dt.datetime.now(TZ)
-    yesterday = (now - dt.timedelta(days=1)).date()
-    since = dt.datetime.combine(yesterday, dt.time.min, tzinfo=TZ)
-    until = since + dt.timedelta(days=1)
+    now = dt.datetime.now(dt.timezone.utc)
+    since = now - dt.timedelta(hours=24)                    # 滚动过去 24 小时
+    bj = ZoneInfo("Asia/Shanghai")
+    label = f"近24h（{since.astimezone(bj):%m-%d %H:%M} ~ {now.astimezone(bj):%m-%d %H:%M}）"
 
-    print("① 上品 ..."); listing = listing_stats(since, until)
-    print("② 销售(整店) ..."); sales = sales_summary(yesterday)
-    print("② 销售(产品) ..."); top = top_products(since, until)
+    print("① 上品 ..."); listing = listing_stats(since, now)
+    print("② 销售(整店) ..."); sales = sales_summary(since, now)
+    print("② 销售(产品) ..."); top = top_products(since, now)
     print("③ 截图 ...")
     out_dir = "/tmp/maden_shots"; os.makedirs(out_dir, exist_ok=True)
     shots = take_screenshots(out_dir)
@@ -463,7 +481,7 @@ def main():
     receive_id, id_type = resolve_target(token)
     upload_product_thumbs(token, top)
     img_keys = upload_screenshots(token, shots)
-    card = build_card(listing, sales, top, img_keys, str(yesterday))
+    card = build_card(listing, sales, top, img_keys, label)
     feishu_send_card(token, receive_id, id_type, card)
 
 
