@@ -29,7 +29,7 @@ CONFIG = {
     "API_VERSION": "2025-10",
     "STORE_TIMEZONE": "America/Los_Angeles",
 
-    "TARGET_TOTAL": 0,          # 应上：0=默认显示当前数；后面填计划数
+    "TARGET_TOTAL": 1356,       # 应上(计划)数；0=显示当前数
     "YDAY_BASIS": "created",    # 昨日上品：created / published / updated
     "TOP_N": 20,
     "SCROLL_SCREENS": 3,        # 首页滚动截图屏数
@@ -102,37 +102,23 @@ def shopifyql_rows(ql):
 
 
 def listing_stats(since_dt, until_dt):
-    total_active = products_count("status:active")
-    # 近 24 小时新建(上新)数
+    total_active = products_count("status:active OR status:draft")   # 含草稿
+    # 近 24 小时上新数
     new_cnt = products_count(
         f"created_at:>='{since_dt.isoformat()}' created_at:<'{until_dt.isoformat()}'")
     target = CONFIG["TARGET_TOTAL"] or total_active
     return {"total_now": total_active, "total_target": target, "yday_listed": new_cnt}
 
 
-def sales_summary(since_dt, until_dt):
-    """按小时取 sessions/conversion_rate，累加落在 [since, until) 的小时 = 滚动24小时。"""
+def sales_summary(day):
+    """昨日整天(店铺时区)的整店访客/转化率。"""
+    d = day.isoformat()
     out = {"sessions": "—", "conv": "—"}
-    rows = shopifyql_rows(
-        "FROM sessions SHOW sessions, conversion_rate SINCE -2d UNTIL today TIMESERIES hour")
-    tot_s, tot_conv, got = 0, 0.0, False
-    for r in rows:
-        h = r.get("hour")
-        if not h:
-            continue
-        try:
-            t = dt.datetime.fromisoformat(h.replace("Z", "+00:00"))
-        except Exception:
-            continue
-        if since_dt <= t < until_dt:
-            s = int(float(r.get("sessions") or 0))
-            cv = float(r.get("conversion_rate") or 0)
-            tot_s += s
-            tot_conv += s * cv
-            got = True
-    if got:
-        out["sessions"] = tot_s
-        out["conv"] = f"{(tot_conv / tot_s * 100) if tot_s else 0:.2f}%"
+    rows = shopifyql_rows(f"FROM sessions SHOW sessions, conversion_rate SINCE {d} UNTIL {d}")
+    if rows:
+        r = rows[0]
+        out["sessions"] = int(float(r.get("sessions") or 0))
+        out["conv"] = f"{float(r.get('conversion_rate') or 0) * 100:.2f}%"
     return out
 
 
@@ -386,16 +372,16 @@ def build_card(listing, sales, top, img_keys, report_date):
             f"近 24 小时上新：**{listing['yday_listed']}**"}},
         {"tag": "hr"},
         {"tag": "div", "text": {"tag": "lark_md", "content":
-            f"**② 销售日报（近 24 小时）**\n"
+            f"**② 销售日报（昨日 · 美西时间）**\n"
             f"整店访客 **{sales['sessions']}** ｜ 整店转化率 **{sales['conv']}**\n"
-            f"<font color='grey'>注：访客/转化率取整店数据 —— Shopify 标准分析无法把访客/转化率拆到单品，"
-            f"故不在下表逐款展示。</font>"}},
+            f"<font color='grey'>注：① 访客/转化率为整店数据，Shopify 分析不支持拆到单品；"
+            f"② 平台数据有数小时回传延迟，本报告统计昨日完整自然日，数据已基本回传到位。</font>"}},
         {"tag": "div", "text": {"tag": "lark_md",
             "content": f"**产品明细（按销售额 Top {CONFIG['TOP_N']}）**"}},
     ]
 
     if not top:
-        elements.append({"tag": "div", "text": {"tag": "lark_md", "content": "_近24小时无销售_"}})
+        elements.append({"tag": "div", "text": {"tag": "lark_md", "content": "_昨日无销售_"}})
     for r in top:
         txt = {"tag": "div", "text": {"tag": "lark_md", "content":
                f"**款号 {r['style']}**\n{r['title']}\n"
@@ -465,14 +451,21 @@ def feishu_send_card(token, receive_id, id_type, card):
 
 def main():
     _HEADERS["X-Shopify-Access-Token"] = shopify_token()   # 换 Shopify token
-    now = dt.datetime.now(dt.timezone.utc)
-    since = now - dt.timedelta(hours=24)                    # 滚动过去 24 小时
-    bj = ZoneInfo("Asia/Shanghai")
-    label = f"近24h（{since.astimezone(bj):%m-%d %H:%M} ~ {now.astimezone(bj):%m-%d %H:%M}）"
 
-    print("① 上品 ..."); listing = listing_stats(since, now)
-    print("② 销售(整店) ..."); sales = sales_summary(since, now)
-    print("② 销售(产品) ..."); top = top_products(since, now)
+    # 上品：滚动过去 24 小时
+    now_utc = dt.datetime.now(dt.timezone.utc)
+    since_24h = now_utc - dt.timedelta(hours=24)
+
+    # 销售/访客：美西店铺时间的“昨天”整天
+    now_store = dt.datetime.now(TZ)
+    yesterday = (now_store - dt.timedelta(days=1)).date()
+    day_since = dt.datetime.combine(yesterday, dt.time.min, tzinfo=TZ)
+    day_until = day_since + dt.timedelta(days=1)
+    label = f"{yesterday}（美西）"
+
+    print("① 上品(近24h) ..."); listing = listing_stats(since_24h, now_utc)
+    print("② 销售(整店·昨日) ..."); sales = sales_summary(yesterday)
+    print("② 销售(产品·昨日) ..."); top = top_products(day_since, day_until)
     print("③ 截图 ...")
     out_dir = "/tmp/maden_shots"; os.makedirs(out_dir, exist_ok=True)
     shots = take_screenshots(out_dir)
