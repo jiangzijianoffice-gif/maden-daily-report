@@ -399,28 +399,49 @@ def build_card(listing, sales, top, img_keys, report_date):
         else:
             elements.append(txt)
 
-    # ③ 陈列（多图并排 img_combination）
+    # ③ 陈列
     elements.append({"tag": "hr"})
     elements.append({"tag": "div", "text": {"tag": "lark_md", "content": "**③ 陈列日报**"}})
     n = CONFIG["SCROLL_SCREENS"]
 
-    def add_row(title, keys):
-        imgs = [{"img_key": img_keys[k]} for k in keys if img_keys.get(k)]
-        if not imgs:
-            return
-        elements.append({"tag": "div", "text": {"tag": "lark_md", "content": f"**{title}**"}})
-        if len(imgs) == 1:
-            elements.append({"tag": "img", "img_key": imgs[0]["img_key"],
-                             "alt": {"tag": "plain_text", "content": title}})
-        else:
-            elements.append({"tag": "img_combination",
-                             "combination_mode": "bisect" if len(imgs) == 2 else "trisect",
-                             "img_list": imgs})
+    def add_img(key, caption):
+        k = img_keys.get(key)
+        if k:
+            elements.append({"tag": "img", "img_key": k,
+                             "alt": {"tag": "plain_text", "content": caption},
+                             "title": {"tag": "lark_md", "content": caption}})
 
-    add_row(f"PC · 首页（滑动 {n} 屏）", [f"pc_home_{i}" for i in range(1, n + 1)])
-    add_row(f"移动 · 首页（滑动 {n} 屏）", [f"mb_home_{i}" for i in range(1, n + 1)])
-    add_row("销量排序（Shop All）", ["pc_shopall", "mb_shopall"])
-    add_row("新品排序（New Arrivals）", ["pc_new", "mb_new"])
+    def add_img_half(key, caption):
+        """移动端图缩小：放进一半宽度的列。"""
+        k = img_keys.get(key)
+        if not k:
+            return
+        elements.append({"tag": "div", "text": {"tag": "lark_md", "content": caption}})
+        elements.append({
+            "tag": "column_set", "flex_mode": "none",
+            "background_style": "default", "horizontal_spacing": "default",
+            "columns": [
+                {"tag": "column", "width": "weighted", "weight": 1,
+                 "elements": [{"tag": "img", "img_key": k,
+                               "alt": {"tag": "plain_text", "content": caption}}]},
+                {"tag": "column", "width": "weighted", "weight": 1, "elements": []},
+            ],
+        })
+
+    elements.append({"tag": "div", "text": {"tag": "lark_md",
+                     "content": f"**PC · 首页（滑动 {n} 屏）**"}})
+    for i in range(1, n + 1):
+        add_img(f"pc_home_{i}", f"PC 首页第{i}屏")
+    elements.append({"tag": "div", "text": {"tag": "lark_md",
+                     "content": f"**移动 · 首页（滑动 {n} 屏）**"}})
+    for i in range(1, n + 1):
+        add_img_half(f"mb_home_{i}", f"移动 首页第{i}屏")
+    elements.append({"tag": "div", "text": {"tag": "lark_md", "content": "**销量排序（Shop All）**"}})
+    add_img("pc_shopall", "PC 销量排序")
+    add_img_half("mb_shopall", "移动 销量排序")
+    elements.append({"tag": "div", "text": {"tag": "lark_md", "content": "**新品排序（New Arrivals）**"}})
+    add_img("pc_new", "PC 新品排序")
+    add_img_half("mb_new", "移动 新品排序")
 
     # ④ 预留
     elements.append({"tag": "hr"})
