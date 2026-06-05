@@ -111,14 +111,30 @@ def listing_stats(since_dt, until_dt):
 
 
 def sales_summary(day):
-    """昨日整天(店铺时区)的整店访客/转化率。"""
+    """昨日整天(店铺时区)的整店访客/转化率 + 来源拆分。
+    sessions 为 Shopify 已剔除机器人的真人访问量；转化率按各来源加权重算。"""
     d = day.isoformat()
-    out = {"sessions": "—", "conv": "—"}
-    rows = shopifyql_rows(f"FROM sessions SHOW sessions, conversion_rate SINCE {d} UNTIL {d}")
-    if rows:
-        r = rows[0]
-        out["sessions"] = int(float(r.get("sessions") or 0))
-        out["conv"] = f"{float(r.get('conversion_rate') or 0) * 100:.2f}%"
+    out = {"sessions": "—", "conv": "—", "v_search_social": "—", "v_direct": "—"}
+    rows = shopifyql_rows(
+        f"FROM sessions SHOW sessions, conversion_rate "
+        f"GROUP BY referrer_source SINCE {d} UNTIL {d}")
+    if not rows:
+        return out
+    tot_s, tot_conv, ss, direct = 0, 0.0, 0, 0
+    for r in rows:
+        src = (r.get("referrer_source") or "").lower()
+        s = int(float(r.get("sessions") or 0))
+        cv = float(r.get("conversion_rate") or 0)
+        tot_s += s
+        tot_conv += s * cv
+        if src in ("search", "social"):
+            ss += s
+        elif src == "direct":
+            direct += s
+    out["sessions"] = tot_s
+    out["v_search_social"] = ss
+    out["v_direct"] = direct
+    out["conv"] = f"{(tot_conv / tot_s * 100) if tot_s else 0:.2f}%"
     return out
 
 
@@ -373,9 +389,8 @@ def build_card(listing, sales, top, img_keys, report_date):
         {"tag": "hr"},
         {"tag": "div", "text": {"tag": "lark_md", "content":
             f"**② 销售日报（昨日 · 美西时间）**\n"
-            f"整店访客 **{sales['sessions']}** ｜ 整店转化率 **{sales['conv']}**\n"
-            f"<font color='grey'>注：① 访客/转化率为整店数据，Shopify 分析不支持拆到单品；"
-            f"② 平台数据有数小时回传延迟，本报告统计昨日完整自然日，数据已基本回传到位。</font>"}},
+            f"所有访客 **{sales['sessions']}** ｜ 整店转化率 **{sales['conv']}**\n"
+            f"搜索和推荐 **{sales['v_search_social']}** ｜ 站外直链 **{sales['v_direct']}**"}},
         {"tag": "div", "text": {"tag": "lark_md",
             "content": f"**产品明细（按销售额 Top {CONFIG['TOP_N']}）**"}},
     ]
