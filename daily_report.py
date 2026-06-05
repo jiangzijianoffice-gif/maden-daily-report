@@ -29,7 +29,7 @@ CONFIG = {
     "API_VERSION": "2025-10",
     "STORE_TIMEZONE": "America/Los_Angeles",
 
-    "TARGET_TOTAL": 1356,       # 应上(计划)数；0=显示当前数
+    "TARGET_TOTAL": 1280,       # 应上(计划)数；0=显示当前数
     "YDAY_BASIS": "created",    # 昨日上品：created / published / updated
     "TOP_N": 20,
     "SCROLL_SCREENS": 3,        # 首页滚动截图屏数
@@ -411,37 +411,17 @@ def build_card(listing, sales, top, img_keys, report_date):
                              "alt": {"tag": "plain_text", "content": caption},
                              "title": {"tag": "lark_md", "content": caption}})
 
-    def add_img_half(key, caption):
-        """移动端图缩小：放进一半宽度的列。"""
-        k = img_keys.get(key)
-        if not k:
-            return
-        elements.append({"tag": "div", "text": {"tag": "lark_md", "content": caption}})
-        elements.append({
-            "tag": "column_set", "flex_mode": "none",
-            "background_style": "default", "horizontal_spacing": "default",
-            "columns": [
-                {"tag": "column", "width": "weighted", "weight": 1,
-                 "elements": [{"tag": "img", "img_key": k,
-                               "alt": {"tag": "plain_text", "content": caption}}]},
-                {"tag": "column", "width": "weighted", "weight": 1, "elements": []},
-            ],
-        })
-
-    elements.append({"tag": "div", "text": {"tag": "lark_md",
-                     "content": f"**PC · 首页（滑动 {n} 屏）**"}})
-    for i in range(1, n + 1):
-        add_img(f"pc_home_{i}", f"PC 首页第{i}屏")
-    elements.append({"tag": "div", "text": {"tag": "lark_md",
-                     "content": f"**移动 · 首页（滑动 {n} 屏）**"}})
-    for i in range(1, n + 1):
-        add_img_half(f"mb_home_{i}", f"移动 首页第{i}屏")
+    for tag, name in (("pc", "PC"), ("mb", "移动")):
+        elements.append({"tag": "div", "text": {"tag": "lark_md",
+                         "content": f"**{name} · 首页（滑动 {n} 屏）**"}})
+        for i in range(1, n + 1):
+            add_img(f"{tag}_home_{i}", f"{name} 首页第{i}屏")
     elements.append({"tag": "div", "text": {"tag": "lark_md", "content": "**销量排序（Shop All）**"}})
     add_img("pc_shopall", "PC 销量排序")
-    add_img_half("mb_shopall", "移动 销量排序")
+    add_img("mb_shopall", "移动 销量排序")
     elements.append({"tag": "div", "text": {"tag": "lark_md", "content": "**新品排序（New Arrivals）**"}})
     add_img("pc_new", "PC 新品排序")
-    add_img_half("mb_new", "移动 新品排序")
+    add_img("mb_new", "移动 新品排序")
 
     # ④ 预留
     elements.append({"tag": "hr"})
