@@ -492,8 +492,8 @@ def build_card(listing, sales, top, img_keys, report_date):
             f"支付金额 **${sales.get('pay', 0):,.1f}**"
             f"{'（GA4·真人）' if sales.get('source') == 'GA4' else ''}"}},
         {"tag": "note", "elements": [{"tag": "lark_md", "content":
-            "注：欧盟地区受隐私政策（GDPR）限制，部分访客未计入 GA4 统计，"
-            "可能导致转化率失真，相关数据仅供参考。"}]},
+            "注：欧盟受隐私政策限制，转化率不准确，仅供参考。"}]},
+           
         {"tag": "div", "text": {"tag": "lark_md",
             "content": f"**产品明细（按销售额 Top {CONFIG['TOP_N']}）**"}},
     ]
