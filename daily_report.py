@@ -164,11 +164,56 @@ def ga4_summary(day):
     }
 
 
+def ga4_item_stats(day):
+    """GA4 商品级：每个商品的浏览数(近似访客)与 浏览→购买转化率。
+    返回 {商品名小写: {"views": int, "cr": "x.xx%"}}；无配置/无数据/失败 → {}。
+    注：GA4 商品维度是商品名(itemName)，靠它与 Shopify 标题匹配。"""
+    if not (GA4_PROPERTY_ID and GA4_CREDENTIALS):
+        return {}
+    try:
+        from google.analytics.data_v1beta import BetaAnalyticsDataClient
+        from google.analytics.data_v1beta.types import (
+            RunReportRequest, DateRange, Dimension, Metric)
+        from google.oauth2 import service_account
+        info = json.loads(GA4_CREDENTIALS)
+        creds = service_account.Credentials.from_service_account_info(
+            info, scopes=["https://www.googleapis.com/auth/analytics.readonly"])
+        client = BetaAnalyticsDataClient(credentials=creds)
+        d = day.isoformat()
+        req = RunReportRequest(
+            property=f"properties/{GA4_PROPERTY_ID}",
+            date_ranges=[DateRange(start_date=d, end_date=d)],
+            dimensions=[Dimension(name="itemName")],
+            metrics=[Metric(name="itemsViewed"), Metric(name="itemsPurchased")],
+            limit=250,
+        )
+        resp = client.run_report(req)
+    except Exception as e:
+        print("GA4 商品数据失败:", e)
+        return {}
+    out = {}
+    for row in resp.rows:
+        name = (row.dimension_values[0].value or "").strip().lower()
+        if not name:
+            continue
+        views = int(float(row.metric_values[0].value or 0))
+        purch = int(float(row.metric_values[1].value or 0))
+        out[name] = {"views": views,
+                     "cr": f"{(purch / views * 100) if views else 0:.2f}%"}
+    return out
+
+
 def sales_summary(day):
-    """昨日整天(店铺时区)的整店访客/转化率 + 来源拆分。
-    sessions 为 Shopify 已剔除机器人的真人访问量；转化率按各来源加权重算。"""
+    """昨日整天(店铺时区)的整店访客/转化率 + 来源拆分 + 支付金额。
+    sessions 为 Shopify 口径(含少量机器人)；GA4 有数据后由 main 切换为真人口径。
+    支付金额(total_sales)恒取 Shopify。"""
     d = day.isoformat()
-    out = {"sessions": "—", "conv": "—", "v_search_social": "—", "v_direct": "—"}
+    out = {"sessions": "—", "conv": "—", "v_search_social": "—",
+           "v_direct": "—", "pay": 0.0, "source": "Shopify"}
+    # 支付金额：恒取 Shopify（无论有无 session 数据）
+    pay_rows = shopifyql_rows(f"FROM sales SHOW total_sales SINCE {d} UNTIL {d}")
+    if pay_rows:
+        out["pay"] = float(pay_rows[0].get("total_sales") or 0)
     rows = shopifyql_rows(
         f"FROM sessions SHOW sessions, conversion_rate "
         f"GROUP BY referrer_source SINCE {d} UNTIL {d}")
@@ -443,9 +488,12 @@ def build_card(listing, sales, top, img_keys, report_date):
         {"tag": "hr"},
         {"tag": "div", "text": {"tag": "lark_md", "content":
             f"**② 销售日报（昨日 · 美西时间）**\n"
-            f"所有访客 **{sales['sessions']}** ｜ 转化率 **{sales['conv']}**"
-            f"{'（GA4·真人）' if sales.get('source') == 'GA4' else ''}\n"
-            f"搜索和推荐 **{sales['v_search_social']}** ｜ 站外直链 **{sales['v_direct']}**"}},
+            f"整店访客 **{sales['sessions']}** ｜ 整店转化率 **{sales['conv']}** ｜ "
+            f"支付金额 **${sales.get('pay', 0):,.1f}**"
+            f"{'（GA4·真人）' if sales.get('source') == 'GA4' else ''}"}},
+        {"tag": "note", "elements": [{"tag": "lark_md", "content":
+            "注：欧盟地区受隐私政策（GDPR）限制，部分访客未计入 GA4 统计，"
+            "可能导致转化率失真，相关数据仅供参考。"}]},
         {"tag": "div", "text": {"tag": "lark_md",
             "content": f"**产品明细（按销售额 Top {CONFIG['TOP_N']}）**"}},
     ]
@@ -454,7 +502,8 @@ def build_card(listing, sales, top, img_keys, report_date):
         elements.append({"tag": "div", "text": {"tag": "lark_md", "content": "_昨日无销售_"}})
     for r in top:
         txt = {"tag": "div", "text": {"tag": "lark_md", "content":
-               f"**款号 {r['style']}**\n{r['title']}\n"
+               f"**款号：{r['style']}**\n{r['title']}\n"
+               f"访客数 {r.get('visitors','—')} ｜ 转化率 {r.get('item_cr','—')} ｜ "
                f"销量 {r['units']} ｜ 销售额 ${r['sales']:.2f} ｜ 退款率 {r['refund_rate']:.1f}%"}}
         if r.get("img_key"):
             elements.append({
@@ -535,8 +584,20 @@ def main():
 
     print("① 上品(近24h) ..."); listing = listing_stats(since_24h, now_utc)
     print("② 销售(整店·昨日) ...")
-    sales = ga4_summary(yesterday) or sales_summary(yesterday)
-    print("② 销售(产品·昨日) ..."); top = top_products(day_since, day_until)
+    sh = sales_summary(yesterday)
+    ga = ga4_summary(yesterday)
+    if ga and ga.get("sessions") and ga["sessions"] > 0:
+        sales = ga                          # GA4 有真人数据 → 用 GA4
+        sales["pay"] = sh.get("pay", 0.0)   # 支付金额恒取 Shopify
+    else:
+        sales = sh                          # GA4 暂无数据(这两天) → 用 Shopify 口径
+    print("② 销售(产品·昨日) ...")
+    top = top_products(day_since, day_until)
+    items_ga = ga4_item_stats(yesterday)    # GA4 商品级访客/转化（无数据则空 → 显示"—"）
+    for r in top:
+        m = items_ga.get((r.get("title") or "").strip().lower())
+        r["visitors"] = m["views"] if m else "—"
+        r["item_cr"] = m["cr"] if m else "—"
     print("③ 截图 ...")
     out_dir = "/tmp/maden_shots"; os.makedirs(out_dir, exist_ok=True)
     shots = take_screenshots(out_dir)
