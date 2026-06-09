@@ -49,6 +49,8 @@ SHOPIFY_CLIENT_SECRET = os.environ.get("SHOPIFY_CLIENT_SECRET", "")
 FEISHU_APP_ID = os.environ.get("FEISHU_APP_ID", "")
 FEISHU_APP_SECRET = os.environ.get("FEISHU_APP_SECRET", "")
 ISSUE_NOTE = os.environ.get("ISSUE_NOTE", "").strip()   # ④ 解决不了的问题；空=暂无
+GA4_PROPERTY_ID = os.environ.get("GA4_PROPERTY_ID", "").strip()      # GA4 属性ID(纯数字)
+GA4_CREDENTIALS = os.environ.get("GA4_CREDENTIALS", "").strip()      # GA4 服务账号 JSON 全文
 
 TZ = ZoneInfo(CONFIG["STORE_TIMEZONE"])
 GQL_URL = f"https://{CONFIG['STORE_DOMAIN']}/admin/api/{CONFIG['API_VERSION']}/graphql.json"
@@ -108,6 +110,58 @@ def listing_stats(since_dt, until_dt):
         f"created_at:>='{since_dt.isoformat()}' created_at:<'{until_dt.isoformat()}'")
     target = CONFIG["TARGET_TOTAL"] or total_active
     return {"total_now": total_active, "total_target": target, "yday_listed": new_cnt}
+
+
+def ga4_summary(day):
+    """用 GA4 Data API 读某一天(店铺时区)的真人访客/转化 + 渠道拆分。
+    返回 dict；GA4 未配置或失败时返回 None（调用方回退到 Shopify 口径）。"""
+    if not (GA4_PROPERTY_ID and GA4_CREDENTIALS):
+        return None
+    try:
+        from google.analytics.data_v1beta import BetaAnalyticsDataClient
+        from google.analytics.data_v1beta.types import (
+            RunReportRequest, DateRange, Dimension, Metric)
+        from google.oauth2 import service_account
+    except Exception as e:
+        print("GA4 库未安装:", e)
+        return None
+    try:
+        info = json.loads(GA4_CREDENTIALS)
+        creds = service_account.Credentials.from_service_account_info(
+            info, scopes=["https://www.googleapis.com/auth/analytics.readonly"])
+        client = BetaAnalyticsDataClient(credentials=creds)
+        d = day.isoformat()
+        # 按默认渠道分组取 会话数 + 会话转化率
+        req = RunReportRequest(
+            property=f"properties/{GA4_PROPERTY_ID}",
+            date_ranges=[DateRange(start_date=d, end_date=d)],
+            dimensions=[Dimension(name="sessionDefaultChannelGroup")],
+            metrics=[Metric(name="sessions"), Metric(name="sessionKeyEventRate")],
+        )
+        resp = client.run_report(req)
+    except Exception as e:
+        print("GA4 查询失败:", e)
+        return None
+
+    total_s, ss, direct = 0, 0, 0
+    conv_num = 0.0
+    for row in resp.rows:
+        ch = (row.dimension_values[0].value or "").lower()
+        s = int(float(row.metric_values[0].value or 0))
+        cr = float(row.metric_values[1].value or 0)   # 0~1
+        total_s += s
+        conv_num += s * cr
+        if any(k in ch for k in ("organic", "search", "social", "referral")):
+            ss += s
+        if "direct" in ch:
+            direct += s
+    return {
+        "sessions": total_s,
+        "v_search_social": ss,
+        "v_direct": direct,
+        "conv": f"{(conv_num / total_s * 100) if total_s else 0:.2f}%",
+        "source": "GA4",
+    }
 
 
 def sales_summary(day):
@@ -389,7 +443,8 @@ def build_card(listing, sales, top, img_keys, report_date):
         {"tag": "hr"},
         {"tag": "div", "text": {"tag": "lark_md", "content":
             f"**② 销售日报（昨日 · 美西时间）**\n"
-            f"所有访客 **{sales['sessions']}** ｜ 整店转化率 **{sales['conv']}**\n"
+            f"所有访客 **{sales['sessions']}** ｜ 转化率 **{sales['conv']}**"
+            f"{'（GA4·真人）' if sales.get('source') == 'GA4' else ''}\n"
             f"搜索和推荐 **{sales['v_search_social']}** ｜ 站外直链 **{sales['v_direct']}**"}},
         {"tag": "div", "text": {"tag": "lark_md",
             "content": f"**产品明细（按销售额 Top {CONFIG['TOP_N']}）**"}},
@@ -479,7 +534,8 @@ def main():
     label = f"{yesterday}（美西）"
 
     print("① 上品(近24h) ..."); listing = listing_stats(since_24h, now_utc)
-    print("② 销售(整店·昨日) ..."); sales = sales_summary(yesterday)
+    print("② 销售(整店·昨日) ...")
+    sales = ga4_summary(yesterday) or sales_summary(yesterday)
     print("② 销售(产品·昨日) ..."); top = top_products(day_since, day_until)
     print("③ 截图 ...")
     out_dir = "/tmp/maden_shots"; os.makedirs(out_dir, exist_ok=True)
