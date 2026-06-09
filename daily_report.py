@@ -493,7 +493,6 @@ def build_card(listing, sales, top, img_keys, report_date):
             f"{'（GA4·真人）' if sales.get('source') == 'GA4' else ''}"}},
         {"tag": "note", "elements": [{"tag": "lark_md", "content":
             "注：欧盟受隐私政策限制，转化率不准确，仅供参考。"}]},
-           
         {"tag": "div", "text": {"tag": "lark_md",
             "content": f"**产品明细（按销售额 Top {CONFIG['TOP_N']}）**"}},
     ]
