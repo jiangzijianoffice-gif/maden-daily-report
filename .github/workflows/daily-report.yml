@@ -23,5 +23,4 @@ jobs:
           ISSUE_NOTE: ${{ vars.ISSUE_NOTE }}
           GA4_PROPERTY_ID: ${{ secrets.GA4_PROPERTY_ID }}
           GA4_CREDENTIALS: ${{ secrets.GA4_CREDENTIALS }}
-          GA4_ITEM_ALIASES: ${{ vars.GA4_ITEM_ALIASES }}
         run: python daily_report.py

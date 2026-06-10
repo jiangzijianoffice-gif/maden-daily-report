@@ -54,7 +54,6 @@ FEISHU_APP_SECRET = os.environ.get("FEISHU_APP_SECRET", "")
 ISSUE_NOTE = os.environ.get("ISSUE_NOTE", "").strip()   # ④ 解决不了的问题；空=暂无
 GA4_PROPERTY_ID = os.environ.get("GA4_PROPERTY_ID", "").strip()      # GA4 属性ID(纯数字)
 GA4_CREDENTIALS = os.environ.get("GA4_CREDENTIALS", "").strip()      # GA4 服务账号 JSON 全文
-GA4_ITEM_ALIASES = os.environ.get("GA4_ITEM_ALIASES", "").strip()    # GA4商品名/ID -> Shopify款号/SKU/handle/标题
 
 TZ = ZoneInfo(CONFIG["STORE_TIMEZONE"])
 GQL_URL = f"https://{CONFIG['STORE_DOMAIN']}/admin/api/{CONFIG['API_VERSION']}/graphql.json"
@@ -90,78 +89,6 @@ def id_keys(value):
 
 def money(value):
     return float(value or 0)
-
-
-def load_ga4_item_aliases():
-    if not GA4_ITEM_ALIASES:
-        return {}
-    try:
-        raw = json.loads(GA4_ITEM_ALIASES)
-    except Exception as e:
-        print("GA4_ITEM_ALIASES 不是合法 JSON，已忽略:", e)
-        return {}
-    if not isinstance(raw, dict):
-        print("GA4_ITEM_ALIASES 必须是 JSON object，已忽略")
-        return {}
-
-    aliases = {}
-    for source, target in raw.items():
-        source_keys = set()
-        source_keys.update(id_keys(source))
-        source_text = norm_text(source)
-        if source_text:
-            source_keys.add(f"title:{source_text}")
-        for key in source_keys:
-            aliases[key] = target
-    return aliases
-
-
-def alias_lookup_keys(item):
-    keys = set()
-    for key in item.get("ga4_item_keys") or id_keys(item.get("ga4_item_id")):
-        keys.add(key)
-    item_id = norm_id(item.get("ga4_item_id"))
-    if item_id:
-        keys.add(item_id)
-    title_key = norm_text(item.get("title"))
-    if title_key:
-        keys.add(f"title:{title_key}")
-    return keys
-
-
-def product_from_alias_target(target, catalog):
-    id_values, title_values = [], []
-    if isinstance(target, dict):
-        for key in ("id", "product_id", "variant_id", "sku", "style", "model_number", "handle"):
-            if target.get(key):
-                id_values.append(target[key])
-        for key in ("title", "name"):
-            if target.get(key):
-                title_values.append(target[key])
-    else:
-        id_values.append(target)
-        title_values.append(target)
-
-    for raw in id_values:
-        for key in id_keys(raw):
-            if key in catalog["by_id"]:
-                return catalog["by_id"][key]
-
-    for raw in title_values:
-        title_key = norm_text(raw)
-        if title_key and title_key in catalog["by_title"]:
-            return catalog["by_title"][title_key]
-
-    best, best_score = None, 0.0
-    for raw in title_values:
-        title_key = norm_text(raw)
-        if not title_key:
-            continue
-        for product in catalog["products"]:
-            score = SequenceMatcher(None, title_key, product["title_key"]).ratio()
-            if score > best_score:
-                best, best_score = product, score
-    return best if best_score >= 0.92 else None
 
 
 def shopify_token():
@@ -304,9 +231,11 @@ def ga4_item_stats(day):
 
     resp = None
     last_error = None
-    for dim_names in (("itemName", "itemId"), ("itemName",)):
+    used_dim_names = ()
+    for dim_names in (("itemId", "itemName"), ("itemId",), ("itemName",)):
         try:
             resp = run_report(dim_names)
+            used_dim_names = dim_names
             break
         except Exception as e:
             last_error = e
@@ -318,9 +247,12 @@ def ga4_item_stats(day):
 
     agg = {}
     for row in resp.rows:
-        dims = row.dimension_values
-        name = (dims[0].value if len(dims) > 0 else "").strip()
-        item_id = (dims[1].value if len(dims) > 1 else "").strip()
+        dims = {
+            name: (row.dimension_values[i].value or "").strip()
+            for i, name in enumerate(used_dim_names)
+        }
+        name = dims.get("itemName", "")
+        item_id = dims.get("itemId", "")
         if not (name or item_id):
             continue
         views = int(float(row.metric_values[0].value or 0))
@@ -501,17 +433,13 @@ def sales_product_stats(since_dt, until_dt):
     return {"rows": list(agg.values()), "by_id": by_id, "by_title": by_title}
 
 
-def match_shopify_product(item, catalog, aliases=None):
-    aliases = aliases or {}
-    for alias_key in alias_lookup_keys(item):
-        if alias_key in aliases:
-            product = product_from_alias_target(aliases[alias_key], catalog)
-            if product:
-                return product
-
-    for item_id in (item.get("ga4_item_keys") or id_keys(item.get("ga4_item_id"))):
+def match_shopify_product(item, catalog):
+    item_ids = item.get("ga4_item_keys") or id_keys(item.get("ga4_item_id"))
+    for item_id in item_ids:
         if item_id in catalog["by_id"]:
             return catalog["by_id"][item_id]
+    if item_ids:
+        return None
 
     title_key = norm_text(item.get("title"))
     if not title_key:
@@ -527,16 +455,19 @@ def match_shopify_product(item, catalog, aliases=None):
     return best if best_score >= 0.90 else None
 
 
-def build_top_by_visitors(items_ga, catalog, sales_index, aliases=None):
+def build_top_by_visitors(items_ga, catalog, sales_index):
     grouped = {}
     unmatched = []
     ordered = sorted(items_ga, key=lambda r: r.get("visitors", 0), reverse=True)
     for item in ordered:
-        product = match_shopify_product(item, catalog, aliases)
+        product = match_shopify_product(item, catalog)
         if not product:
             if len(unmatched) < 8:
-                raw_name = item.get("title") or item.get("ga4_item_id") or EMPTY_VALUE
-                unmatched.append(f"{ascii(raw_name)[1:-1]}({item.get('visitors', 0)})")
+                raw_id = item.get("ga4_item_id") or EMPTY_VALUE
+                raw_name = item.get("title") or EMPTY_VALUE
+                unmatched.append(
+                    f"id={ascii(raw_id)[1:-1]} name={ascii(raw_name)[1:-1]} views={item.get('visitors', 0)}"
+                )
             continue
 
         product_key = product.get("id") or product.get("title_key")
@@ -877,8 +808,7 @@ def main():
     items_ga = ga4_item_stats(yesterday)    # GA4 商品级访客/转化；榜单完全按这里排序
     catalog = shopify_product_catalog()
     sales_index = sales_product_stats(day_since, day_until)
-    aliases = load_ga4_item_aliases()
-    top = build_top_by_visitors(items_ga, catalog, sales_index, aliases)
+    top = build_top_by_visitors(items_ga, catalog, sales_index)
     print("③ 截图 ...")
     out_dir = "/tmp/maden_shots"; os.makedirs(out_dir, exist_ok=True)
     shots = take_screenshots(out_dir)
