@@ -76,6 +76,17 @@ def norm_id(value):
     return text.rsplit("/", 1)[-1].lower()
 
 
+def id_keys(value):
+    text = str(value or "").strip()
+    if not text or text.lower() in {"(not set)", "not set", "undefined", "null"}:
+        return set()
+    last = norm_id(text)
+    simple = re.sub(r"[^a-z0-9]+", "-", last.lower()).strip("-")
+    keys = {simple} if simple else set()
+    keys.update(re.findall(r"\d{5,}", text))
+    return keys
+
+
 def money(value):
     return float(value or 0)
 
@@ -243,14 +254,17 @@ def ga4_item_stats(day):
         purch = int(float(row.metric_values[1].value or 0))
         if views <= 0:
             continue
-        key = norm_id(item_id) or norm_text(name)
+        item_keys = id_keys(item_id)
+        key = sorted(item_keys)[0] if item_keys else norm_text(name)
         rec = agg.setdefault(key, {
             "title": name or item_id,
             "ga4_item_id": item_id,
+            "ga4_item_keys": set(),
             "visitors": 0,
             "purchases": 0,
             "_best_views": -1,
         })
+        rec["ga4_item_keys"].update(item_keys)
         rec["visitors"] += views
         rec["purchases"] += purch
         if views > rec["_best_views"]:
@@ -308,7 +322,7 @@ def shopify_product_catalog():
       products(first:250, after:$cursor, query:"status:active OR status:draft"){
         pageInfo{ hasNextPage endCursor }
         nodes{
-          id title
+          id title handle
           featuredImage{ url }
           metafield(namespace:"custom", key:"model_number"){ value }
           variants(first:100){
@@ -321,22 +335,20 @@ def shopify_product_catalog():
         data = gql(q, {"cursor": cursor})["products"]
         for p in data["nodes"]:
             title = p.get("title") or ""
+            style = (p.get("metafield") or {}).get("value") or EMPTY_VALUE
             product = {
                 "id": p.get("id"),
                 "title": title,
                 "title_key": norm_text(title),
-                "style": (p.get("metafield") or {}).get("value") or EMPTY_VALUE,
+                "style": style,
                 "image": (p.get("featuredImage") or {}).get("url"),
                 "ids": set(),
             }
-            key = norm_id(p.get("id"))
-            if key:
-                product["ids"].add(key)
+            for raw in (p.get("id"), p.get("handle"), style):
+                product["ids"].update(id_keys(raw))
             for v in ((p.get("variants") or {}).get("nodes") or []):
                 for raw in (v.get("id"), v.get("sku")):
-                    key = norm_id(raw)
-                    if key:
-                        product["ids"].add(key)
+                    product["ids"].update(id_keys(raw))
             catalog["products"].append(product)
             if product["title_key"]:
                 catalog["by_title"][product["title_key"]] = product
@@ -408,8 +420,7 @@ def sales_product_stats(since_dt, until_dt):
     by_id, by_title = {}, {}
     for rec in agg.values():
         rec["refund_rate"] = (rec["refund"] / rec["sales"] * 100) if rec["sales"] else 0.0
-        key = norm_id(rec.get("id"))
-        if key:
+        for key in id_keys(rec.get("id")):
             by_id[key] = rec
         title_key = norm_text(rec.get("title"))
         if title_key:
@@ -418,9 +429,9 @@ def sales_product_stats(since_dt, until_dt):
 
 
 def match_shopify_product(item, catalog):
-    item_id = norm_id(item.get("ga4_item_id"))
-    if item_id and item_id in catalog["by_id"]:
-        return catalog["by_id"][item_id]
+    for item_id in (item.get("ga4_item_keys") or id_keys(item.get("ga4_item_id"))):
+        if item_id in catalog["by_id"]:
+            return catalog["by_id"][item_id]
 
     title_key = norm_text(item.get("title"))
     if not title_key:
@@ -437,32 +448,46 @@ def match_shopify_product(item, catalog):
 
 
 def build_top_by_visitors(items_ga, catalog, sales_index):
-    rows = []
+    grouped = {}
+    unmatched = []
     ordered = sorted(items_ga, key=lambda r: r.get("visitors", 0), reverse=True)
-    for item in ordered[:CONFIG["TOP_N"]]:
-        row = {
-            "title": item.get("title") or EMPTY_VALUE,
-            "style": EMPTY_VALUE,
-            "image": None,
+    for item in ordered:
+        product = match_shopify_product(item, catalog)
+        if not product:
+            if len(unmatched) < 8:
+                raw_name = item.get("title") or item.get("ga4_item_id") or EMPTY_VALUE
+                unmatched.append(f"{ascii(raw_name)[1:-1]}({item.get('visitors', 0)})")
+            continue
+
+        product_key = product.get("id") or product.get("title_key")
+        row = grouped.setdefault(product_key, {
+            "title": product.get("title") or item.get("title") or EMPTY_VALUE,
+            "style": product.get("style") or EMPTY_VALUE,
+            "image": product.get("image"),
             "units": 0,
             "sales": 0.0,
             "refund_rate": 0.0,
-            "visitors": item.get("visitors", 0),
-            "item_cr": item.get("item_cr", EMPTY_VALUE),
-            "ga4_item_id": item.get("ga4_item_id", ""),
-        }
-        product = match_shopify_product(item, catalog)
+            "visitors": 0,
+            "purchases": 0,
+            "item_cr": EMPTY_VALUE,
+            "product_ids": product.get("ids", set()),
+        })
+        row["visitors"] += item.get("visitors", 0)
+        row["purchases"] += item.get("purchases", 0)
+
+    if unmatched:
+        print("GA4 商品未匹配 Shopify，已跳过:", "；".join(unmatched))
+
+    rows = sorted(grouped.values(), key=lambda r: r["visitors"], reverse=True)[:CONFIG["TOP_N"]]
+    for row in rows:
+        row["item_cr"] = f"{(row['purchases'] / row['visitors'] * 100) if row['visitors'] else 0:.2f}%"
         sale = None
-        if product:
-            row["title"] = product.get("title") or row["title"]
-            row["style"] = product.get("style") or EMPTY_VALUE
-            row["image"] = product.get("image")
-            for key in product.get("ids", set()):
-                sale = sales_index["by_id"].get(key)
-                if sale:
-                    break
+        for key in row.get("product_ids", set()):
+            sale = sales_index["by_id"].get(key)
+            if sale:
+                break
         if not sale:
-            sale = sales_index["by_title"].get(norm_text(item.get("title")))
+            sale = sales_index["by_title"].get(norm_text(row.get("title")))
         if sale:
             row["units"] = sale.get("units", 0)
             row["sales"] = sale.get("sales", 0.0)
@@ -470,7 +495,8 @@ def build_top_by_visitors(items_ga, catalog, sales_index):
             if row["style"] == EMPTY_VALUE:
                 row["style"] = sale.get("style", EMPTY_VALUE)
             row["image"] = row["image"] or sale.get("image")
-        rows.append(row)
+        row.pop("purchases", None)
+        row.pop("product_ids", None)
     return rows
 
 
@@ -675,7 +701,7 @@ def build_card(listing, sales, top, img_keys, report_date):
     ]
 
     if not top:
-        elements.append({"tag": "div", "text": {"tag": "lark_md", "content": "_GA4 暂无商品级访客数据_"}})
+        elements.append({"tag": "div", "text": {"tag": "lark_md", "content": "_GA4 暂无可匹配的商品级访客数据_"}})
     for r in top:
         txt = {"tag": "div", "text": {"tag": "lark_md", "content":
                f"**款号：{r['style']}**\n{r['title']}\n"
