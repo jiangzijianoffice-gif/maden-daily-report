@@ -16,6 +16,9 @@ MADEN 海外独立站日报 -> 飞书机器人推送
 import os
 import json
 import datetime as dt
+import re
+import unicodedata
+from difflib import SequenceMatcher
 from zoneinfo import ZoneInfo
 
 import requests
@@ -56,6 +59,25 @@ TZ = ZoneInfo(CONFIG["STORE_TIMEZONE"])
 GQL_URL = f"https://{CONFIG['STORE_DOMAIN']}/admin/api/{CONFIG['API_VERSION']}/graphql.json"
 FB = CONFIG["FEISHU_BASE"].rstrip("/")
 _HEADERS = {"Content-Type": "application/json"}   # 运行时填入 token
+EMPTY_VALUE = "—"
+
+
+def norm_text(value):
+    text = unicodedata.normalize("NFKD", str(value or "")).lower()
+    text = "".join(ch for ch in text if not unicodedata.combining(ch))
+    text = re.sub(r"[^\w]+", " ", text, flags=re.UNICODE)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def norm_id(value):
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    return text.rsplit("/", 1)[-1].lower()
+
+
+def money(value):
+    return float(value or 0)
 
 
 def shopify_token():
@@ -165,43 +187,82 @@ def ga4_summary(day):
 
 
 def ga4_item_stats(day):
-    """GA4 商品级：每个商品的浏览数(近似访客)与 浏览→购买转化率。
-    返回 {商品名小写: {"views": int, "cr": "x.xx%"}}；无配置/无数据/失败 → {}。
-    注：GA4 商品维度是商品名(itemName)，靠它与 Shopify 标题匹配。"""
     if not (GA4_PROPERTY_ID and GA4_CREDENTIALS):
-        return {}
+        return []
     try:
         from google.analytics.data_v1beta import BetaAnalyticsDataClient
         from google.analytics.data_v1beta.types import (
-            RunReportRequest, DateRange, Dimension, Metric)
+            RunReportRequest, DateRange, Dimension, Metric, OrderBy)
         from google.oauth2 import service_account
         info = json.loads(GA4_CREDENTIALS)
         creds = service_account.Credentials.from_service_account_info(
             info, scopes=["https://www.googleapis.com/auth/analytics.readonly"])
         client = BetaAnalyticsDataClient(credentials=creds)
-        d = day.isoformat()
+    except Exception as e:
+        print("GA4 商品数据初始化失败:", e)
+        return []
+
+    d = day.isoformat()
+
+    def run_report(dim_names):
         req = RunReportRequest(
             property=f"properties/{GA4_PROPERTY_ID}",
             date_ranges=[DateRange(start_date=d, end_date=d)],
-            dimensions=[Dimension(name="itemName")],
+            dimensions=[Dimension(name=name) for name in dim_names],
             metrics=[Metric(name="itemsViewed"), Metric(name="itemsPurchased")],
-            limit=250,
+            order_bys=[OrderBy(
+                metric=OrderBy.MetricOrderBy(metric_name="itemsViewed"),
+                desc=True,
+            )],
+            limit=1000,
         )
-        resp = client.run_report(req)
-    except Exception as e:
-        print("GA4 商品数据失败:", e)
-        return {}
-    out = {}
+        return client.run_report(req)
+
+    resp = None
+    last_error = None
+    for dim_names in (("itemName", "itemId"), ("itemName",)):
+        try:
+            resp = run_report(dim_names)
+            break
+        except Exception as e:
+            last_error = e
+            if len(dim_names) > 1:
+                print("GA4 商品 ID 维度不可用，改用商品名匹配:", e)
+    if resp is None:
+        print("GA4 商品数据失败:", last_error)
+        return []
+
+    agg = {}
     for row in resp.rows:
-        name = (row.dimension_values[0].value or "").strip().lower()
-        if not name:
+        dims = row.dimension_values
+        name = (dims[0].value if len(dims) > 0 else "").strip()
+        item_id = (dims[1].value if len(dims) > 1 else "").strip()
+        if not (name or item_id):
             continue
         views = int(float(row.metric_values[0].value or 0))
         purch = int(float(row.metric_values[1].value or 0))
-        out[name] = {"views": views,
-                     "cr": f"{(purch / views * 100) if views else 0:.2f}%"}
-    return out
+        if views <= 0:
+            continue
+        key = norm_id(item_id) or norm_text(name)
+        rec = agg.setdefault(key, {
+            "title": name or item_id,
+            "ga4_item_id": item_id,
+            "visitors": 0,
+            "purchases": 0,
+            "_best_views": -1,
+        })
+        rec["visitors"] += views
+        rec["purchases"] += purch
+        if views > rec["_best_views"]:
+            rec["title"] = name or rec["title"]
+            rec["ga4_item_id"] = item_id or rec["ga4_item_id"]
+            rec["_best_views"] = views
 
+    rows = sorted(agg.values(), key=lambda r: r["visitors"], reverse=True)
+    for r in rows:
+        r["item_cr"] = f"{(r['purchases'] / r['visitors'] * 100) if r['visitors'] else 0:.2f}%"
+        r.pop("_best_views", None)
+    return rows
 
 def sales_summary(day):
     """昨日整天(店铺时区)的整店访客/转化率 + 来源拆分 + 支付金额。
@@ -236,9 +297,59 @@ def sales_summary(day):
     out["conv"] = f"{(tot_conv / tot_s * 100) if tot_s else 0:.2f}%"
     return out
 
+# ============================================================
+# 产品明细：GA4 访客 Top20 + Shopify 补充字段
+# ============================================================
+def shopify_product_catalog():
+    catalog = {"products": [], "by_id": {}, "by_title": {}}
+    cursor = None
+    q = """
+    query($cursor:String){
+      products(first:250, after:$cursor, query:"status:active OR status:draft"){
+        pageInfo{ hasNextPage endCursor }
+        nodes{
+          id title
+          featuredImage{ url }
+          metafield(namespace:"custom", key:"model_number"){ value }
+          variants(first:100){
+            nodes{ id sku }
+          }
+        }
+      }
+    }"""
+    while True:
+        data = gql(q, {"cursor": cursor})["products"]
+        for p in data["nodes"]:
+            title = p.get("title") or ""
+            product = {
+                "id": p.get("id"),
+                "title": title,
+                "title_key": norm_text(title),
+                "style": (p.get("metafield") or {}).get("value") or EMPTY_VALUE,
+                "image": (p.get("featuredImage") or {}).get("url"),
+                "ids": set(),
+            }
+            key = norm_id(p.get("id"))
+            if key:
+                product["ids"].add(key)
+            for v in ((p.get("variants") or {}).get("nodes") or []):
+                for raw in (v.get("id"), v.get("sku")):
+                    key = norm_id(raw)
+                    if key:
+                        product["ids"].add(key)
+            catalog["products"].append(product)
+            if product["title_key"]:
+                catalog["by_title"][product["title_key"]] = product
+            for key in product["ids"]:
+                catalog["by_id"][key] = product
+        if data["pageInfo"]["hasNextPage"]:
+            cursor = data["pageInfo"]["endCursor"]
+        else:
+            break
+    return catalog
 
-def top_products(since_dt, until_dt):
-    """产品明细：款号 / 图 / 名称 / 销量(订购数量) / 销售额(毛) / 退款率。"""
+
+def sales_product_stats(since_dt, until_dt):
     agg = {}
     cursor = None
     query_str = (f"created_at:>='{since_dt.isoformat()}' "
@@ -272,28 +383,94 @@ def top_products(since_dt, until_dt):
                 if not p:
                     continue
                 rec = agg.setdefault(p["id"], {
+                    "id": p["id"],
                     "title": p["title"],
-                    "style": (p.get("metafield") or {}).get("value") or "—",
+                    "style": (p.get("metafield") or {}).get("value") or EMPTY_VALUE,
                     "image": (p.get("featuredImage") or {}).get("url"),
                     "units": 0, "sales": 0.0, "refund": 0.0})
-                rec["units"] += li["quantity"]                                  # 实际订购数量
-                rec["sales"] += float(li["originalTotalSet"]["shopMoney"]["amount"])  # 毛销售额
+                rec["units"] += li["quantity"]
+                rec["sales"] += money(li["originalTotalSet"]["shopMoney"]["amount"])
             for rf in o["refunds"]:
                 for rli in rf["refundLineItems"]["nodes"]:
                     p = (rli.get("lineItem") or {}).get("product")
                     if not p:
                         continue
-                    rec = agg.setdefault(p["id"], {"title": "", "style": "—",
+                    rec = agg.setdefault(p["id"], {"id": p["id"], "title": "",
+                                                   "style": EMPTY_VALUE,
                                                    "image": None, "units": 0,
                                                    "sales": 0.0, "refund": 0.0})
-                    rec["refund"] += float(rli["subtotalSet"]["shopMoney"]["amount"])
+                    rec["refund"] += money(rli["subtotalSet"]["shopMoney"]["amount"])
         if data["pageInfo"]["hasNextPage"]:
             cursor = data["pageInfo"]["endCursor"]
         else:
             break
-    rows = sorted(agg.values(), key=lambda r: r["sales"], reverse=True)[:CONFIG["TOP_N"]]
-    for r in rows:
-        r["refund_rate"] = (r["refund"] / r["sales"] * 100) if r["sales"] else 0.0
+
+    by_id, by_title = {}, {}
+    for rec in agg.values():
+        rec["refund_rate"] = (rec["refund"] / rec["sales"] * 100) if rec["sales"] else 0.0
+        key = norm_id(rec.get("id"))
+        if key:
+            by_id[key] = rec
+        title_key = norm_text(rec.get("title"))
+        if title_key:
+            by_title[title_key] = rec
+    return {"rows": list(agg.values()), "by_id": by_id, "by_title": by_title}
+
+
+def match_shopify_product(item, catalog):
+    item_id = norm_id(item.get("ga4_item_id"))
+    if item_id and item_id in catalog["by_id"]:
+        return catalog["by_id"][item_id]
+
+    title_key = norm_text(item.get("title"))
+    if not title_key:
+        return None
+    if title_key in catalog["by_title"]:
+        return catalog["by_title"][title_key]
+
+    best, best_score = None, 0.0
+    for product in catalog["products"]:
+        score = SequenceMatcher(None, title_key, product["title_key"]).ratio()
+        if score > best_score:
+            best, best_score = product, score
+    return best if best_score >= 0.90 else None
+
+
+def build_top_by_visitors(items_ga, catalog, sales_index):
+    rows = []
+    ordered = sorted(items_ga, key=lambda r: r.get("visitors", 0), reverse=True)
+    for item in ordered[:CONFIG["TOP_N"]]:
+        row = {
+            "title": item.get("title") or EMPTY_VALUE,
+            "style": EMPTY_VALUE,
+            "image": None,
+            "units": 0,
+            "sales": 0.0,
+            "refund_rate": 0.0,
+            "visitors": item.get("visitors", 0),
+            "item_cr": item.get("item_cr", EMPTY_VALUE),
+            "ga4_item_id": item.get("ga4_item_id", ""),
+        }
+        product = match_shopify_product(item, catalog)
+        sale = None
+        if product:
+            row["title"] = product.get("title") or row["title"]
+            row["style"] = product.get("style") or EMPTY_VALUE
+            row["image"] = product.get("image")
+            for key in product.get("ids", set()):
+                sale = sales_index["by_id"].get(key)
+                if sale:
+                    break
+        if not sale:
+            sale = sales_index["by_title"].get(norm_text(item.get("title")))
+        if sale:
+            row["units"] = sale.get("units", 0)
+            row["sales"] = sale.get("sales", 0.0)
+            row["refund_rate"] = sale.get("refund_rate", 0.0)
+            if row["style"] == EMPTY_VALUE:
+                row["style"] = sale.get("style", EMPTY_VALUE)
+            row["image"] = row["image"] or sale.get("image")
+        rows.append(row)
     return rows
 
 
@@ -494,11 +671,11 @@ def build_card(listing, sales, top, img_keys, report_date):
         {"tag": "note", "elements": [{"tag": "lark_md", "content":
             "注：欧盟受隐私政策限制，转化率不准确，仅供参考。"}]},
         {"tag": "div", "text": {"tag": "lark_md",
-            "content": f"**产品明细（按销售额 Top {CONFIG['TOP_N']}）**"}},
+            "content": f"**产品明细（按访客数 Top {CONFIG['TOP_N']}）**"}},
     ]
 
     if not top:
-        elements.append({"tag": "div", "text": {"tag": "lark_md", "content": "_昨日无销售_"}})
+        elements.append({"tag": "div", "text": {"tag": "lark_md", "content": "_GA4 暂无商品级访客数据_"}})
     for r in top:
         txt = {"tag": "div", "text": {"tag": "lark_md", "content":
                f"**款号：{r['style']}**\n{r['title']}\n"
@@ -590,13 +767,11 @@ def main():
         sales["pay"] = sh.get("pay", 0.0)   # 支付金额恒取 Shopify
     else:
         sales = sh                          # GA4 暂无数据(这两天) → 用 Shopify 口径
-    print("② 销售(产品·昨日) ...")
-    top = top_products(day_since, day_until)
-    items_ga = ga4_item_stats(yesterday)    # GA4 商品级访客/转化（无数据则空 → 显示"—"）
-    for r in top:
-        m = items_ga.get((r.get("title") or "").strip().lower())
-        r["visitors"] = m["views"] if m else "—"
-        r["item_cr"] = m["cr"] if m else "—"
+    print("② 销售(产品·访客Top20·昨日) ...")
+    items_ga = ga4_item_stats(yesterday)    # GA4 商品级访客/转化；榜单完全按这里排序
+    catalog = shopify_product_catalog()
+    sales_index = sales_product_stats(day_since, day_until)
+    top = build_top_by_visitors(items_ga, catalog, sales_index)
     print("③ 截图 ...")
     out_dir = "/tmp/maden_shots"; os.makedirs(out_dir, exist_ok=True)
     shots = take_screenshots(out_dir)
