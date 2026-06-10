@@ -552,6 +552,62 @@ def _preload_lazy(page, vh):
         pass
 
 
+BAD_PAGE_MARKERS = (
+    "there was a problem loading this website",
+    "try refreshing the page",
+    "if the site still doesn't load",
+)
+
+
+def _page_has_storefront_error(page):
+    try:
+        text = (page.locator("body").inner_text(timeout=2000) or "").lower()
+        return any(marker in text for marker in BAD_PAGE_MARKERS)
+    except Exception:
+        return True
+
+
+def _warm_scroll_to(page, y, vh):
+    """慢慢滚到目标位置，给懒加载图片一点时间，但不做整页长距离预滚。"""
+    try:
+        steps = sorted(set([0, max(0, y - vh), y]))
+        for pos in steps:
+            page.evaluate(f"window.scrollTo(0, {pos})")
+            page.wait_for_timeout(900)
+            _kill_popups(page)
+        page.wait_for_timeout(1200)
+    except Exception:
+        pass
+
+
+def _capture_view(page, url, y, vh, fp, label, attempts=3):
+    for attempt in range(1, attempts + 1):
+        try:
+            resp = page.goto(url, wait_until="load", timeout=70000)
+            if resp and resp.status >= 400:
+                raise RuntimeError(f"storefront HTTP {resp.status}")
+            page.wait_for_timeout(2500)
+            _kill_popups(page)
+            if _page_has_storefront_error(page):
+                raise RuntimeError("storefront error page after goto")
+
+            _warm_scroll_to(page, y, vh)
+            if _page_has_storefront_error(page):
+                raise RuntimeError("storefront error page after scroll")
+
+            page.screenshot(path=fp)
+            return True
+        except Exception as e:
+            print(f"screenshot retry {attempt}/{attempts} {label}:", e)
+            try:
+                page.goto("about:blank", wait_until="load", timeout=10000)
+            except Exception:
+                pass
+            page.wait_for_timeout(2000 * attempt)
+    print(f"screenshot skipped {label}: storefront did not render cleanly")
+    return False
+
+
 def take_screenshots(out_dir):
     from playwright.sync_api import sync_playwright
     base = CONFIG["STOREFRONT_URL"].rstrip("/")
@@ -559,7 +615,10 @@ def take_screenshots(out_dir):
     pages = {"shopall": base + CONFIG["SHOPALL_PATH"], "new": base + CONFIG["NEW_PATH"]}
     n = CONFIG["SCROLL_SCREENS"]
     devices = {
-        "pc": {"viewport": {"width": 1440, "height": 900}},
+        "pc": {"viewport": {"width": 1440, "height": 900},
+               "user_agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                              "AppleWebKit/537.36 (KHTML, like Gecko) "
+                              "Chrome/125.0.0.0 Safari/537.36")},
         "mb": {"viewport": {"width": 390, "height": 844}, "device_scale_factor": 3,
                "is_mobile": True,
                "user_agent": ("Mozilla/5.0 (iPhone; CPU iPhone OS 16_0 like Mac OS X) "
@@ -573,7 +632,12 @@ def take_screenshots(out_dir):
         except Exception:
             browser = p.chromium.launch(args=["--no-sandbox"])   # 云端用自带 chromium
         for tag, opts in devices.items():
-            ctx = browser.new_context(**opts)
+            ctx = browser.new_context(
+                **opts,
+                locale="en-US",
+                extra_http_headers={"Accept-Language": "en-US,en;q=0.9"},
+                ignore_https_errors=True,
+            )
             # 预先种"已关闭"cookie，Halo 弹窗加载时直接不弹
             try:
                 ctx.add_cookies([{"name": "newsletter-popup", "value": "closed",
@@ -583,35 +647,17 @@ def take_screenshots(out_dir):
             page = ctx.new_page()
             vh = opts["viewport"]["height"]
             # 首页滚动 n 屏
-            try:
-                page.goto(home, wait_until="domcontentloaded", timeout=60000)
-                page.wait_for_timeout(3500)
-                _kill_popups(page)            # 关弹窗
-                _preload_lazy(page, vh)       # 预滚动触发懒加载
-                for i in range(n):
-                    page.evaluate(f"window.scrollTo(0, {i * vh})")
-                    page.wait_for_timeout(1500)
-                    _kill_popups(page)        # 防止弹窗再现
-                    fp = os.path.join(out_dir, f"{tag}_home_{i+1}.png")
-                    page.screenshot(path=fp)
+            for i in range(n):
+                fp = os.path.join(out_dir, f"{tag}_home_{i+1}.png")
+                ok = _capture_view(page, home, i * vh, vh, fp, f"{tag} home {i+1}")
+                if ok:
                     paths[f"{tag}_home_{i+1}"] = fp
-            except Exception as e:
-                print(f"screenshot {tag} home failed:", e)
             # Shop All / 新品 首屏
             for name, url in pages.items():
-                try:
-                    page.goto(url, wait_until="domcontentloaded", timeout=60000)
-                    page.wait_for_timeout(3500)
-                    _kill_popups(page)
-                    _preload_lazy(page, vh)
-                    page.evaluate("window.scrollTo(0, 0)")
-                    page.wait_for_timeout(800)
-                    _kill_popups(page)
-                    fp = os.path.join(out_dir, f"{tag}_{name}.png")
-                    page.screenshot(path=fp)
+                fp = os.path.join(out_dir, f"{tag}_{name}.png")
+                ok = _capture_view(page, url, 0, vh, fp, f"{tag} {name}")
+                if ok:
                     paths[f"{tag}_{name}"] = fp
-                except Exception as e:
-                    print(f"screenshot {tag} {name} failed:", e)
             ctx.close()
         browser.close()
     return paths
