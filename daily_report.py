@@ -317,7 +317,7 @@ def sales_summary(day):
     return out
 
 # ============================================================
-# 产品明细：GA4 访客 Top20 + Shopify 补充字段
+# 产品明细：销量优先 Top20（无销量按访客）；GA4 补访客/转化
 # ============================================================
 def shopify_product_catalog():
     catalog = {"products": [], "by_id": {}, "by_title": {}}
@@ -455,7 +455,9 @@ def match_shopify_product(item, catalog):
     return best if best_score >= 0.90 else None
 
 
-def build_top_by_visitors(items_ga, catalog, sales_index):
+def build_top_sales_first(items_ga, catalog, sales_index):
+    """榜单规则：有销量的按销量从高到低排最前（并列比销售额、再比访客）；
+    无销量的排在后面，按 GA4 访客数降序。昨日卖了但 GA4 没匹配上的产品也强制进榜。"""
     grouped = {}
     unmatched = []
     ordered = sorted(items_ga, key=lambda r: r.get("visitors", 0), reverse=True)
@@ -489,9 +491,10 @@ def build_top_by_visitors(items_ga, catalog, sales_index):
     if unmatched:
         print("GA4 商品未匹配 Shopify，已跳过:", "；".join(unmatched))
 
-    rows = sorted(grouped.values(), key=lambda r: r["visitors"], reverse=True)[:CONFIG["TOP_N"]]
+    # 1) 先给所有 GA4 行挂上昨日销量（先不截断，避免有销量的被访客排序挤掉）
+    rows = list(grouped.values())
+    used_sales = set()
     for row in rows:
-        row["item_cr"] = f"{(row['purchases'] / row['visitors'] * 100) if row['visitors'] else 0:.2f}%"
         sale = None
         for key in row.get("product_ids", set()):
             sale = sales_index["by_id"].get(key)
@@ -500,12 +503,48 @@ def build_top_by_visitors(items_ga, catalog, sales_index):
         if not sale:
             sale = sales_index["by_title"].get(norm_text(row.get("title")))
         if sale:
+            used_sales.add(id(sale))
             row["units"] = sale.get("units", 0)
             row["sales"] = sale.get("sales", 0.0)
             row["refund_rate"] = sale.get("refund_rate", 0.0)
             if row["style"] == EMPTY_VALUE:
                 row["style"] = sale.get("style", EMPTY_VALUE)
             row["image"] = row["image"] or sale.get("image")
+
+    # 2) 昨日卖了、但 GA4 里没出现/没匹配上的产品，也必须进榜
+    for sale in sales_index["rows"]:
+        if id(sale) in used_sales:
+            continue
+        if sale.get("units", 0) <= 0 and sale.get("sales", 0.0) <= 0:
+            continue   # 纯退款等记录不进榜
+        rows.append({
+            "title": sale.get("title") or EMPTY_VALUE,
+            "style": sale.get("style") or EMPTY_VALUE,
+            "image": sale.get("image"),
+            "units": sale.get("units", 0),
+            "sales": sale.get("sales", 0.0),
+            "refund_rate": sale.get("refund_rate", 0.0),
+            "visitors": 0,
+            "purchases": 0,
+        })
+
+    # 3) 排序：有销量的在前(销量↓→销售额↓→访客↓)；无销量的在后(按访客↓)
+    rows.sort(key=lambda r: (
+        1 if r.get("units", 0) > 0 else 0,
+        r.get("units", 0),
+        r.get("sales", 0.0),
+        r.get("visitors", 0) or 0,
+    ), reverse=True)
+    rows = rows[:CONFIG["TOP_N"]]
+
+    # 4) 收尾：算单品转化率；GA4 没数的访客/转化显示 "—"
+    for row in rows:
+        v = row.get("visitors", 0) or 0
+        if v > 0:
+            row["item_cr"] = f"{(row.get('purchases', 0) / v * 100):.2f}%"
+        else:
+            row["item_cr"] = EMPTY_VALUE
+            row["visitors"] = EMPTY_VALUE
         row.pop("purchases", None)
         row.pop("product_ids", None)
     return rows
@@ -754,11 +793,11 @@ def build_card(listing, sales, top, img_keys, report_date):
         {"tag": "note", "elements": [{"tag": "lark_md", "content":
             "注：欧盟受隐私政策限制，转化率不准确，仅供参考。"}]},
         {"tag": "div", "text": {"tag": "lark_md",
-            "content": f"**产品明细（按访客数 Top {CONFIG['TOP_N']}）**"}},
+            "content": f"**产品明细（按销量 Top {CONFIG['TOP_N']}，无销量按访客）**"}},
     ]
 
     if not top:
-        elements.append({"tag": "div", "text": {"tag": "lark_md", "content": "_GA4 暂无可匹配的商品级访客数据_"}})
+        elements.append({"tag": "div", "text": {"tag": "lark_md", "content": "_昨日无销量，且 GA4 暂无商品级访客数据_"}})
     for r in top:
         txt = {"tag": "div", "text": {"tag": "lark_md", "content":
                f"**款号：{r['style']}**\n{r['title']}\n"
@@ -834,7 +873,7 @@ def main():
     now_utc = dt.datetime.now(dt.timezone.utc)
     since_24h = now_utc - dt.timedelta(hours=24)
 
-    # 销售/访客：美西店铺时间的“昨天”整天
+    # 销售/访客：美西店铺时间的"昨天"整天
     now_store = dt.datetime.now(TZ)
     yesterday = (now_store - dt.timedelta(days=1)).date()
     day_since = dt.datetime.combine(yesterday, dt.time.min, tzinfo=TZ)
@@ -850,11 +889,11 @@ def main():
         sales["pay"] = sh.get("pay", 0.0)   # 支付金额恒取 Shopify
     else:
         sales = sh                          # GA4 暂无数据(这两天) → 用 Shopify 口径
-    print("② 销售(产品·访客Top20·昨日) ...")
-    items_ga = ga4_item_stats(yesterday)    # GA4 商品级访客/转化；榜单完全按这里排序
+    print("② 销售(产品·销量优先Top20·昨日) ...")
+    items_ga = ga4_item_stats(yesterday)    # GA4 商品级访客/转化（补访客数 + 排无销量部分）
     catalog = shopify_product_catalog()
     sales_index = sales_product_stats(day_since, day_until)
-    top = build_top_by_visitors(items_ga, catalog, sales_index)
+    top = build_top_sales_first(items_ga, catalog, sales_index)
     print("③ 截图 ...")
     out_dir = "/tmp/maden_shots"; os.makedirs(out_dir, exist_ok=True)
     shots = take_screenshots(out_dir)
