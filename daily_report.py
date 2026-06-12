@@ -164,12 +164,17 @@ def ga4_summary(day):
             info, scopes=["https://www.googleapis.com/auth/analytics.readonly"])
         client = BetaAnalyticsDataClient(credentials=creds)
         d = day.isoformat()
-        # 整店“访客”必须用 activeUsers，不能用 sessions。
-        # sessions 是会话数，会明显高于 Shopify 后台看到的访客/用户数。
+        # 整店“访客”用 activeUsers；转化率用购买专用 purchaserConversionRate。
+        # 不用 sessions / userKeyEventRate，避免把访问次数或其它关键事件混进来。
         req = RunReportRequest(
             property=f"properties/{GA4_PROPERTY_ID}",
             date_ranges=[DateRange(start_date=d, end_date=d)],
-            metrics=[Metric(name="activeUsers"), Metric(name="userKeyEventRate")],
+            metrics=[
+                Metric(name="activeUsers"),
+                Metric(name="purchaserConversionRate"),
+                Metric(name="ecommercePurchases"),
+                Metric(name="sessions"),
+            ],
         )
         resp = client.run_report(req)
     except Exception as e:
@@ -181,7 +186,13 @@ def ga4_summary(day):
     row = resp.rows[0]
     users = int(float(row.metric_values[0].value or 0))
     cr = float(row.metric_values[1].value or 0)   # 0~1
-    print(f"GA4 summary date={day.isoformat()} activeUsers={users} userKeyEventRate={cr}")
+    purchases = int(float(row.metric_values[2].value or 0))
+    sessions = int(float(row.metric_values[3].value or 0))
+    print(
+        f"GA4 summary date={day.isoformat()} "
+        f"activeUsers={users} sessions={sessions} "
+        f"ecommercePurchases={purchases} purchaserConversionRate={cr}"
+    )
     return {
         "sessions": users,
         "v_search_social": "—",
@@ -214,9 +225,14 @@ def ga4_item_stats(day):
             property=f"properties/{GA4_PROPERTY_ID}",
             date_ranges=[DateRange(start_date=d, end_date=d)],
             dimensions=[Dimension(name=name) for name in dim_names],
-            metrics=[Metric(name="itemsViewed"), Metric(name="itemsPurchased")],
+            metrics=[
+                Metric(name="activeUsers"),
+                Metric(name="purchaseToViewRate"),
+                Metric(name="itemsViewed"),
+                Metric(name="itemsPurchased"),
+            ],
             order_bys=[OrderBy(
-                metric=OrderBy.MetricOrderBy(metric_name="itemsViewed"),
+                metric=OrderBy.MetricOrderBy(metric_name="activeUsers"),
                 desc=True,
             )],
             limit=1000,
@@ -249,9 +265,11 @@ def ga4_item_stats(day):
         item_id = dims.get("itemId", "")
         if not (name or item_id):
             continue
-        views = int(float(row.metric_values[0].value or 0))
-        purch = int(float(row.metric_values[1].value or 0))
-        if views <= 0:
+        users = int(float(row.metric_values[0].value or 0))
+        purchase_to_view = float(row.metric_values[1].value or 0)   # 0~1，购买用户 / 浏览用户
+        views = int(float(row.metric_values[2].value or 0))
+        units_purchased = int(float(row.metric_values[3].value or 0))
+        if users <= 0:
             continue
         item_keys = id_keys(item_id)
         key = sorted(item_keys)[0] if item_keys else norm_text(name)
@@ -260,21 +278,25 @@ def ga4_item_stats(day):
             "ga4_item_id": item_id,
             "ga4_item_keys": set(),
             "visitors": 0,
-            "purchases": 0,
-            "_best_views": -1,
+            "purchasers": 0.0,
+            "item_views": 0,
+            "items_purchased": 0,
+            "_best_visitors": -1,
         })
         rec["ga4_item_keys"].update(item_keys)
-        rec["visitors"] += views
-        rec["purchases"] += purch
-        if views > rec["_best_views"]:
+        rec["visitors"] += users
+        rec["purchasers"] += users * purchase_to_view
+        rec["item_views"] += views
+        rec["items_purchased"] += units_purchased
+        if users > rec["_best_visitors"]:
             rec["title"] = name or rec["title"]
             rec["ga4_item_id"] = item_id or rec["ga4_item_id"]
-            rec["_best_views"] = views
+            rec["_best_visitors"] = users
 
     rows = sorted(agg.values(), key=lambda r: r["visitors"], reverse=True)
     for r in rows:
-        r["item_cr"] = f"{(r['purchases'] / r['visitors'] * 100) if r['visitors'] else 0:.2f}%"
-        r.pop("_best_views", None)
+        r["item_cr"] = f"{(r['purchasers'] / r['visitors'] * 100) if r['visitors'] else 0:.2f}%"
+        r.pop("_best_visitors", None)
     return rows
 
 def sales_summary(day):
@@ -475,12 +497,12 @@ def build_top_sales_first(items_ga, catalog, sales_index):
             "sales": 0.0,
             "refund_rate": 0.0,
             "visitors": 0,
-            "purchases": 0,
+            "purchasers": 0.0,
             "item_cr": EMPTY_VALUE,
             "product_ids": product.get("ids", set()),
         })
         row["visitors"] += item.get("visitors", 0)
-        row["purchases"] += item.get("purchases", 0)
+        row["purchasers"] += item.get("purchasers", 0.0)
 
     if unmatched:
         print("GA4 商品未匹配 Shopify，已跳过:", "；".join(unmatched))
@@ -519,7 +541,7 @@ def build_top_sales_first(items_ga, catalog, sales_index):
             "sales": sale.get("sales", 0.0),
             "refund_rate": sale.get("refund_rate", 0.0),
             "visitors": 0,
-            "purchases": 0,
+            "purchasers": 0.0,
         })
 
     # 3) 排序：有销量的在前(销量↓→销售额↓→访客↓)；无销量的在后(按访客↓)
@@ -535,11 +557,11 @@ def build_top_sales_first(items_ga, catalog, sales_index):
     for row in rows:
         v = row.get("visitors", 0) or 0
         if v > 0:
-            row["item_cr"] = f"{(row.get('purchases', 0) / v * 100):.2f}%"
+            row["item_cr"] = f"{(row.get('purchasers', 0.0) / v * 100):.2f}%"
         else:
             row["item_cr"] = EMPTY_VALUE
             row["visitors"] = EMPTY_VALUE
-        row.pop("purchases", None)
+        row.pop("purchasers", None)
         row.pop("product_ids", None)
     return rows
 
