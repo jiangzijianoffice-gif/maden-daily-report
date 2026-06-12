@@ -164,14 +164,14 @@ def ga4_summary(day):
             info, scopes=["https://www.googleapis.com/auth/analytics.readonly"])
         client = BetaAnalyticsDataClient(credentials=creds)
         d = day.isoformat()
-        # 整店“访客”用 activeUsers；转化率用购买专用 purchaserConversionRate。
+        # 整店“访客”用 activeUsers；转化率用购买专用 purchaserRate。
         # 不用 sessions / userKeyEventRate，避免把访问次数或其它关键事件混进来。
         req = RunReportRequest(
             property=f"properties/{GA4_PROPERTY_ID}",
             date_ranges=[DateRange(start_date=d, end_date=d)],
             metrics=[
                 Metric(name="activeUsers"),
-                Metric(name="purchaserConversionRate"),
+                Metric(name="purchaserRate"),
                 Metric(name="ecommercePurchases"),
                 Metric(name="sessions"),
             ],
@@ -191,7 +191,7 @@ def ga4_summary(day):
     print(
         f"GA4 summary date={day.isoformat()} "
         f"activeUsers={users} sessions={sessions} "
-        f"ecommercePurchases={purchases} purchaserConversionRate={cr}"
+        f"ecommercePurchases={purchases} purchaserRate={cr}"
     )
     return {
         "sessions": users,
@@ -227,7 +227,7 @@ def ga4_item_stats(day):
             dimensions=[Dimension(name=name) for name in dim_names],
             metrics=[
                 Metric(name="activeUsers"),
-                Metric(name="purchaseToViewRate"),
+                Metric(name="ecommercePurchases"),
                 Metric(name="itemsViewed"),
                 Metric(name="itemsPurchased"),
             ],
@@ -266,7 +266,7 @@ def ga4_item_stats(day):
         if not (name or item_id):
             continue
         users = int(float(row.metric_values[0].value or 0))
-        purchase_to_view = float(row.metric_values[1].value or 0)   # 0~1，购买用户 / 浏览用户
+        orders = int(float(row.metric_values[1].value or 0))
         views = int(float(row.metric_values[2].value or 0))
         units_purchased = int(float(row.metric_values[3].value or 0))
         if users <= 0:
@@ -278,14 +278,14 @@ def ga4_item_stats(day):
             "ga4_item_id": item_id,
             "ga4_item_keys": set(),
             "visitors": 0,
-            "purchasers": 0.0,
+            "orders": 0,
             "item_views": 0,
             "items_purchased": 0,
             "_best_visitors": -1,
         })
         rec["ga4_item_keys"].update(item_keys)
         rec["visitors"] += users
-        rec["purchasers"] += users * purchase_to_view
+        rec["orders"] += orders
         rec["item_views"] += views
         rec["items_purchased"] += units_purchased
         if users > rec["_best_visitors"]:
@@ -295,7 +295,7 @@ def ga4_item_stats(day):
 
     rows = sorted(agg.values(), key=lambda r: r["visitors"], reverse=True)
     for r in rows:
-        r["item_cr"] = f"{(r['purchasers'] / r['visitors'] * 100) if r['visitors'] else 0:.2f}%"
+        r["item_cr"] = f"{(r['orders'] / r['visitors'] * 100) if r['visitors'] else 0:.2f}%"
         r.pop("_best_visitors", None)
     return rows
 
@@ -497,12 +497,12 @@ def build_top_sales_first(items_ga, catalog, sales_index):
             "sales": 0.0,
             "refund_rate": 0.0,
             "visitors": 0,
-            "purchasers": 0.0,
+            "orders": 0,
             "item_cr": EMPTY_VALUE,
             "product_ids": product.get("ids", set()),
         })
         row["visitors"] += item.get("visitors", 0)
-        row["purchasers"] += item.get("purchasers", 0.0)
+        row["orders"] += item.get("orders", 0)
 
     if unmatched:
         print("GA4 商品未匹配 Shopify，已跳过:", "；".join(unmatched))
@@ -541,7 +541,7 @@ def build_top_sales_first(items_ga, catalog, sales_index):
             "sales": sale.get("sales", 0.0),
             "refund_rate": sale.get("refund_rate", 0.0),
             "visitors": 0,
-            "purchasers": 0.0,
+            "orders": 0,
         })
 
     # 3) 排序：有销量的在前(销量↓→销售额↓→访客↓)；无销量的在后(按访客↓)
@@ -557,11 +557,11 @@ def build_top_sales_first(items_ga, catalog, sales_index):
     for row in rows:
         v = row.get("visitors", 0) or 0
         if v > 0:
-            row["item_cr"] = f"{(row.get('purchasers', 0.0) / v * 100):.2f}%"
+            row["item_cr"] = f"{(row.get('orders', 0) / v * 100):.2f}%"
         else:
             row["item_cr"] = EMPTY_VALUE
             row["visitors"] = EMPTY_VALUE
-        row.pop("purchasers", None)
+        row.pop("orders", None)
         row.pop("product_ids", None)
     return rows
 
