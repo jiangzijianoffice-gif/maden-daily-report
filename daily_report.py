@@ -226,13 +226,11 @@ def ga4_item_stats(day):
             date_ranges=[DateRange(start_date=d, end_date=d)],
             dimensions=[Dimension(name=name) for name in dim_names],
             metrics=[
-                Metric(name="activeUsers"),
-                Metric(name="ecommercePurchases"),
                 Metric(name="itemsViewed"),
                 Metric(name="itemsPurchased"),
             ],
             order_bys=[OrderBy(
-                metric=OrderBy.MetricOrderBy(metric_name="activeUsers"),
+                metric=OrderBy.MetricOrderBy(metric_name="itemsViewed"),
                 desc=True,
             )],
             limit=1000,
@@ -265,11 +263,9 @@ def ga4_item_stats(day):
         item_id = dims.get("itemId", "")
         if not (name or item_id):
             continue
-        users = int(float(row.metric_values[0].value or 0))
-        orders = int(float(row.metric_values[1].value or 0))
-        views = int(float(row.metric_values[2].value or 0))
-        units_purchased = int(float(row.metric_values[3].value or 0))
-        if users <= 0:
+        views = int(float(row.metric_values[0].value or 0))
+        units_purchased = int(float(row.metric_values[1].value or 0))
+        if views <= 0:
             continue
         item_keys = id_keys(item_id)
         key = sorted(item_keys)[0] if item_keys else norm_text(name)
@@ -279,24 +275,21 @@ def ga4_item_stats(day):
             "ga4_item_keys": set(),
             "visitors": 0,
             "orders": 0,
-            "item_views": 0,
             "items_purchased": 0,
-            "_best_visitors": -1,
+            "_best_views": -1,
         })
         rec["ga4_item_keys"].update(item_keys)
-        rec["visitors"] += users
-        rec["orders"] += orders
-        rec["item_views"] += views
+        rec["visitors"] += views
         rec["items_purchased"] += units_purchased
-        if users > rec["_best_visitors"]:
+        if views > rec["_best_views"]:
             rec["title"] = name or rec["title"]
             rec["ga4_item_id"] = item_id or rec["ga4_item_id"]
-            rec["_best_visitors"] = users
+            rec["_best_views"] = views
 
     rows = sorted(agg.values(), key=lambda r: r["visitors"], reverse=True)
     for r in rows:
         r["item_cr"] = f"{(r['orders'] / r['visitors'] * 100) if r['visitors'] else 0:.2f}%"
-        r.pop("_best_visitors", None)
+        r.pop("_best_views", None)
     return rows
 
 def sales_summary(day):
@@ -411,6 +404,7 @@ def sales_product_stats(since_dt, until_dt):
     while True:
         data = gql(q, {"q": query_str, "cursor": cursor})["orders"]
         for o in data["nodes"]:
+            order_products = set()
             for li in o["lineItems"]["nodes"]:
                 p = li.get("product")
                 if not p:
@@ -420,7 +414,10 @@ def sales_product_stats(since_dt, until_dt):
                     "title": p["title"],
                     "style": (p.get("metafield") or {}).get("value") or EMPTY_VALUE,
                     "image": (p.get("featuredImage") or {}).get("url"),
-                    "units": 0, "sales": 0.0, "refund": 0.0})
+                    "units": 0, "orders": 0, "sales": 0.0, "refund": 0.0})
+                if p["id"] not in order_products:
+                    rec["orders"] += 1
+                    order_products.add(p["id"])
                 rec["units"] += li["quantity"]
                 rec["sales"] += money(li["originalTotalSet"]["shopMoney"]["amount"])
             for rf in o["refunds"]:
@@ -431,6 +428,7 @@ def sales_product_stats(since_dt, until_dt):
                     rec = agg.setdefault(p["id"], {"id": p["id"], "title": "",
                                                    "style": EMPTY_VALUE,
                                                    "image": None, "units": 0,
+                                                   "orders": 0,
                                                    "sales": 0.0, "refund": 0.0})
                     rec["refund"] += money(rli["subtotalSet"]["shopMoney"]["amount"])
         if data["pageInfo"]["hasNextPage"]:
@@ -521,6 +519,7 @@ def build_top_sales_first(items_ga, catalog, sales_index):
         if sale:
             used_sales.add(id(sale))
             row["units"] = sale.get("units", 0)
+            row["orders"] = sale.get("orders", 0)
             row["sales"] = sale.get("sales", 0.0)
             row["refund_rate"] = sale.get("refund_rate", 0.0)
             if row["style"] == EMPTY_VALUE:
@@ -538,10 +537,10 @@ def build_top_sales_first(items_ga, catalog, sales_index):
             "style": sale.get("style") or EMPTY_VALUE,
             "image": sale.get("image"),
             "units": sale.get("units", 0),
+            "orders": sale.get("orders", 0),
             "sales": sale.get("sales", 0.0),
             "refund_rate": sale.get("refund_rate", 0.0),
             "visitors": 0,
-            "orders": 0,
         })
 
     # 3) 排序：有销量的在前(销量↓→销售额↓→访客↓)；无销量的在后(按访客↓)
