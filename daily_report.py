@@ -146,7 +146,7 @@ def listing_stats(since_dt, until_dt):
 
 
 def ga4_summary(day):
-    """用 GA4 Data API 读某一天(店铺时区)的真人访客/转化 + 渠道拆分。
+    """用 GA4 Data API 读某一天(店铺时区)的真人访客/转化。
     返回 dict；GA4 未配置或失败时返回 None（调用方回退到 Shopify 口径）。"""
     if not (GA4_PROPERTY_ID and GA4_CREDENTIALS):
         return None
@@ -164,35 +164,29 @@ def ga4_summary(day):
             info, scopes=["https://www.googleapis.com/auth/analytics.readonly"])
         client = BetaAnalyticsDataClient(credentials=creds)
         d = day.isoformat()
-        # 按默认渠道分组取 会话数 + 会话转化率
+        # 整店“访客”必须用 activeUsers，不能用 sessions。
+        # sessions 是会话数，会明显高于 Shopify 后台看到的访客/用户数。
         req = RunReportRequest(
             property=f"properties/{GA4_PROPERTY_ID}",
             date_ranges=[DateRange(start_date=d, end_date=d)],
-            dimensions=[Dimension(name="sessionDefaultChannelGroup")],
-            metrics=[Metric(name="sessions"), Metric(name="sessionKeyEventRate")],
+            metrics=[Metric(name="activeUsers"), Metric(name="userKeyEventRate")],
         )
         resp = client.run_report(req)
     except Exception as e:
         print("GA4 查询失败:", e)
         return None
 
-    total_s, ss, direct = 0, 0, 0
-    conv_num = 0.0
-    for row in resp.rows:
-        ch = (row.dimension_values[0].value or "").lower()
-        s = int(float(row.metric_values[0].value or 0))
-        cr = float(row.metric_values[1].value or 0)   # 0~1
-        total_s += s
-        conv_num += s * cr
-        if any(k in ch for k in ("organic", "search", "social", "referral")):
-            ss += s
-        if "direct" in ch:
-            direct += s
+    if not resp.rows:
+        return None
+    row = resp.rows[0]
+    users = int(float(row.metric_values[0].value or 0))
+    cr = float(row.metric_values[1].value or 0)   # 0~1
+    print(f"GA4 summary date={day.isoformat()} activeUsers={users} userKeyEventRate={cr}")
     return {
-        "sessions": total_s,
-        "v_search_social": ss,
-        "v_direct": direct,
-        "conv": f"{(conv_num / total_s * 100) if total_s else 0:.2f}%",
+        "sessions": users,
+        "v_search_social": "—",
+        "v_direct": "—",
+        "conv": f"{cr * 100:.2f}%",
         "source": "GA4",
     }
 
